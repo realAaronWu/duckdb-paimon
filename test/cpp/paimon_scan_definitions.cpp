@@ -120,6 +120,8 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 	REQUIRE(dladdr(init, &init_origin));
 	REQUIRE(dladdr(reinterpret_cast<const void *>(visit), &visit_origin));
 	REQUIRE(init_origin.dli_fbase == visit_origin.dli_fbase);
+	REQUIRE(std::filesystem::equivalent(init_origin.dli_fname, info->file_path));
+	REQUIRE(std::filesystem::equivalent(visit_origin.dli_fname, info->file_path));
 	REQUIRE(visit(nullptr, nullptr) == PaimonScanDefinitionStatusV1::INVALID_ARGUMENT);
 
 	ExtensionLoader loader(*db.instance, "paimon");
@@ -150,8 +152,8 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 		                f.supports_pushdown_extract, f.is_repeatable, f.get_partition_info, f.get_partition_stats,
 		                f.get_virtual_columns, f.get_row_id_columns, f.set_scan_order, f.set_partitions_to_scan,
 		                f.serialize, f.deserialize, f.verify_serialization, f.projection_pushdown, f.filter_pushdown,
-		                f.filter_prune, f.sampling_pushdown, f.late_materialization, f.return_type, f.function_info,
-		                f.order_preservation_type, f.global_initialization, f.parallelism);
+		                f.filter_prune, f.sampling_pushdown, f.late_materialization, f.return_type, f.call_return_type,
+		                f.function_info, f.order_preservation_type, f.global_initialization, f.parallelism);
 	};
 	auto identical = [&](const TableFunction &a, const TableFunction &b) {
 		return a.GetSignature() == b.GetSignature() && properties(a) == properties(b);
@@ -228,9 +230,13 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 	auto replaced = *path;
 	replaced.function = UnexpectedScan;
 	REQUIRE(replaced.get_bind_info == path->get_bind_info);
+	auto changed_call = *path;
+	changed_call.call_return_type = StatementReturnType::NOTHING;
+	REQUIRE(changed_call.call_return_type != path->call_return_type);
 	for (const auto &definition : published) {
 		CHECK_FALSE(identical(definition, *foreign));
 		CHECK_FALSE(identical(definition, replaced));
+		CHECK_FALSE(identical(definition, changed_call));
 	}
 	auto result = connection.Query("SELECT count(*) FROM paimon_scan(" +
 	                               Value(string(PAIMON_FIXTURE_DIR) + "/testdb.db/testtbl").ToSQLString() +
