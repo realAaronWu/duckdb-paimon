@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
  *
- * paimon_snapshot_binding.cpp
+ * paimon_scan_definitions.cpp
  *
  * Copyright (c) 2026, Alibaba Group Holding Limited
  *
@@ -17,7 +17,7 @@
  * limitations under the License.
  *
  * IDENTIFICATION
- *    test/cpp/paimon_snapshot_binding.cpp
+ *    test/cpp/paimon_scan_definitions.cpp
  *
  *-------------------------------------------------------------------------
  */
@@ -28,9 +28,15 @@
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/extension_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "catch.hpp"
 
+#include <array>
 #include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <tuple>
 
@@ -42,14 +48,68 @@ static void SQL(Connection &connection, const string &sql) {
 	REQUIRE_FALSE(result->HasError());
 }
 
+using Status = PaimonScanDefinitionStatusV1;
+
+static_assert(static_cast<int32_t>(Status::OK) == 0);
+static_assert(static_cast<int32_t>(Status::INVALID_ARGUMENT) == 1);
+static_assert(static_cast<int32_t>(Status::VISITOR_REJECTED) == 2);
+static_assert(static_cast<int32_t>(Status::OUT_OF_MEMORY) == 3);
+static_assert(static_cast<int32_t>(Status::INTERNAL_ERROR) == 4);
+
+static bool Compatible(const DatabaseInstance &db, ParsedExtensionMetaData footer, const string &provider_source_id) {
+	return !Settings::Get<AllowExtensionsMetadataMismatchSetting>(db) && footer.AppearsValid() &&
+	       footer.abi_type == ExtensionABIType::CPP && footer.platform == DuckDB::Platform() &&
+	       footer.duckdb_version == ExtensionHelper::GetVersionDirectoryName() && !provider_source_id.empty() &&
+	       provider_source_id == DuckDB::SourceID();
+}
+
+static unique_ptr<FunctionData> UnexpectedBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
+                                               vector<Identifier> &) {
+	throw InternalException("Test overload must not bind");
+}
+
+static void UnexpectedScan(ClientContext &, TableFunctionInput &, DataChunk &) {
+	throw InternalException("Test overload must not execute");
+}
+
 TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon][scan_definitions]") {
 	DBConfig config;
 	config.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
 	DuckDB db(nullptr, &config);
 	Connection connection(db);
-	SQL(connection, "LOAD " + Value(PAIMON_TEST_LOADABLE_PATH).ToSQLString());
-	std::unique_ptr<void, decltype(&dlclose)> module(dlopen(PAIMON_TEST_LOADABLE_PATH, RTLD_NOW | RTLD_NOLOAD),
+	auto &manager = ExtensionManager::Get(*db.instance);
+	REQUIRE_FALSE(manager.ExtensionIsLoaded("paimon"));
+	std::unique_ptr<void, decltype(&dlclose)> absent(dlopen(PAIMON_TEST_LOADABLE_PATH, RTLD_NOW | RTLD_NOLOAD),
 	                                                 dlclose);
+	REQUIRE_FALSE(absent);
+
+	SQL(connection, "LOAD " + Value(PAIMON_TEST_LOADABLE_PATH).ToSQLString());
+	auto info = manager.GetExtensionInfo("paimon");
+	REQUIRE(info);
+	REQUIRE(info->is_loaded);
+	REQUIRE(info->file_path == std::filesystem::canonical(PAIMON_TEST_LOADABLE_PATH).string());
+
+	std::ifstream file(info->file_path, std::ios::binary | std::ios::ate);
+	std::array<char, ParsedExtensionMetaData::FOOTER_SIZE> bytes;
+	REQUIRE(file.tellg() >= static_cast<std::streamoff>(bytes.size()));
+	file.seekg(-static_cast<std::streamoff>(bytes.size()), std::ios::end);
+	REQUIRE(file.read(bytes.data(), bytes.size()));
+	auto footer = ExtensionHelper::ParseExtensionMetaData(bytes.data());
+	REQUIRE(Compatible(*db.instance, footer, PAIMON_TEST_DUCKDB_SOURCE_ID));
+	CHECK_FALSE(Compatible(*db.instance, footer, ""));
+	CHECK_FALSE(Compatible(*db.instance, footer, "wrong-source"));
+	auto wrong_version = footer;
+	wrong_version.duckdb_version.clear();
+	CHECK_FALSE(Compatible(*db.instance, wrong_version, PAIMON_TEST_DUCKDB_SOURCE_ID));
+	auto wrong_abi = footer;
+	wrong_abi.abi_type = ExtensionABIType::UNKNOWN;
+	CHECK_FALSE(Compatible(*db.instance, wrong_abi, PAIMON_TEST_DUCKDB_SOURCE_ID));
+	DBConfig loose_config;
+	loose_config.SetOptionByName("allow_extensions_metadata_mismatch", Value::BOOLEAN(true));
+	DuckDB loose_db(nullptr, &loose_config);
+	CHECK_FALSE(Compatible(*loose_db.instance, footer, PAIMON_TEST_DUCKDB_SOURCE_ID));
+
+	std::unique_ptr<void, decltype(&dlclose)> module(dlopen(info->file_path.c_str(), RTLD_NOW | RTLD_NOLOAD), dlclose);
 	REQUIRE(module);
 	auto visit = reinterpret_cast<decltype(&paimon_visit_scan_definitions_v1)>(
 	    dlsym(module.get(), "paimon_visit_scan_definitions_v1"));
@@ -81,14 +141,31 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 	REQUIRE(bind_data);
 	connection.Rollback();
 
-	auto identical = [](const TableFunction &a, const TableFunction &b) {
-		return a.GetSignature() == b.GetSignature() &&
-		       std::tie(a.function, a.bind, a.init_global, a.init_local, a.get_bind_info, a.pushdown_complex_filter,
-		                a.get_partition_stats, a.to_string, a.projection_pushdown, a.function_info) ==
-		           std::tie(b.function, b.bind, b.init_global, b.init_local, b.get_bind_info, b.pushdown_complex_filter,
-		                    b.get_partition_stats, b.to_string, b.projection_pushdown, b.function_info);
+	auto properties = [](const TableFunction &f) {
+		return std::tie(f.function, f.bind, f.bind_replace, f.bind_operator, f.init_global, f.init_local,
+		                f.in_out_function, f.in_out_function_final, f.statistics, f.statistics_extended, f.dependency,
+		                f.cardinality, f.get_metrics, f.pushdown_complex_filter, f.pushdown_expression, f.to_string,
+		                f.to_sql, f.table_scan_progress, f.get_partition_data, f.get_bind_info, f.get_table_entry,
+		                f.projection_expression_pushdown, f.get_multi_file_reader, f.supports_pushdown_type,
+		                f.supports_pushdown_extract, f.is_repeatable, f.get_partition_info, f.get_partition_stats,
+		                f.get_virtual_columns, f.get_row_id_columns, f.set_scan_order, f.set_partitions_to_scan,
+		                f.serialize, f.deserialize, f.verify_serialization, f.projection_pushdown, f.filter_pushdown,
+		                f.filter_prune, f.sampling_pushdown, f.late_materialization, f.return_type, f.function_info,
+		                f.order_preservation_type, f.global_initialization, f.parallelism);
+	};
+	auto identical = [&](const TableFunction &a, const TableFunction &b) {
+		return a.GetSignature() == b.GetSignature() && properties(a) == properties(b);
 	};
 	REQUIRE(identical(attached, *three));
+
+	TableFunctionSet extra("paimon_scan");
+	extra.AddFunction(TableFunction({LogicalType::INTEGER}, UnexpectedScan, UnexpectedBind));
+	loader.AddFunctionOverload(std::move(extra));
+	REQUIRE(functions.Size() == 3);
+	auto foreign = functions.GetFunctionByArguments(context, {LogicalType::INTEGER});
+	Dl_info foreign_origin {};
+	REQUIRE(dladdr(reinterpret_cast<const void *>(foreign->bind), &foreign_origin));
+	REQUIRE(foreign_origin.dli_fbase != visit_origin.dli_fbase);
 
 	struct State {
 		const TableFunction &path;
@@ -98,6 +175,7 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 		idx_t reject_after = 0;
 		bool path_seen = false;
 		bool three_seen = false;
+		vector<TableFunction> staged;
 	};
 	auto visitor = [](void *data, const TableFunction *function) noexcept {
 		auto &state = *static_cast<State *>(data);
@@ -110,23 +188,56 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 			} else {
 				return false;
 			}
-			return state.seen != state.reject_after;
+			if (state.seen == state.reject_after) {
+				return false;
+			}
+			state.staged.push_back(*function);
+			return true;
 		} catch (...) {
 			return false;
 		}
 	};
-	State state {*path, *three, identical};
-	REQUIRE(visit(&state, visitor) == PaimonScanDefinitionStatusV1::OK);
-	REQUIRE(state.seen == 2);
-	REQUIRE(state.path_seen);
-	REQUIRE(state.three_seen);
+	vector<TableFunction> published;
+	auto publish = [&](Status status, State &state) {
+		if (status != Status::OK || state.seen != 2 || !state.path_seen || !state.three_seen ||
+		    state.staged.size() != 2) {
+			return false;
+		}
+		published = std::move(state.staged);
+		return true;
+	};
 
 	for (idx_t stop : {1, 2}) {
 		State rejected {*path, *three, identical};
 		rejected.reject_after = stop;
-		REQUIRE(visit(&rejected, visitor) == PaimonScanDefinitionStatusV1::VISITOR_REJECTED);
+		const auto status = visit(&rejected, visitor);
+		REQUIRE(status == Status::VISITOR_REJECTED);
 		REQUIRE(rejected.seen == stop);
+		REQUIRE(rejected.staged.size() == stop - 1);
+		CHECK_FALSE(publish(status, rejected));
+		CHECK_FALSE(publish(Status::OK, rejected));
+		REQUIRE(published.empty());
 	}
-	SQL(connection, "SELECT count(*) FROM paimon_scan(" +
-	                    Value(string(PAIMON_FIXTURE_DIR) + "/testdb.db/testtbl").ToSQLString() + ")");
+	State state {*path, *three, identical};
+	const auto status = visit(&state, visitor);
+	REQUIRE(status == Status::OK);
+	CHECK_FALSE(publish(static_cast<Status>(99), state));
+	REQUIRE(published.empty());
+	REQUIRE(publish(status, state));
+	REQUIRE(published.size() == 2);
+	auto replaced = *path;
+	replaced.function = UnexpectedScan;
+	REQUIRE(replaced.get_bind_info == path->get_bind_info);
+	for (const auto &definition : published) {
+		CHECK_FALSE(identical(definition, *foreign));
+		CHECK_FALSE(identical(definition, replaced));
+	}
+	auto result = connection.Query("SELECT count(*) FROM paimon_scan(" +
+	                               Value(string(PAIMON_FIXTURE_DIR) + "/testdb.db/testtbl").ToSQLString() +
+	                               ", snapshot_from_id = 3)");
+	REQUIRE_FALSE(result->HasError());
+	auto chunk = result->Fetch();
+	REQUIRE(chunk);
+	REQUIRE(chunk->size() == 1);
+	REQUIRE(chunk->GetValue(0, 0).GetValue<int64_t>() == 9);
 }

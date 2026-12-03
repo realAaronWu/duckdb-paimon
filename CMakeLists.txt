@@ -267,9 +267,7 @@ if(BUILD_UNITTESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/run_snapshot_binding.cmake"
     DEPENDS unittest_paimon
     USES_TERMINAL)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-     AND ENABLE_EXTENSION_LOAD
-     AND NOT DUCKDB_LOADABLE_FROM_ARCHIVE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_EXTENSION_LOAD)
     add_executable(unittest_paimon_loadable EXCLUDE_FROM_ALL
                    test/cpp/main.cpp test/cpp/paimon_scan_definitions.cpp)
     target_include_directories(unittest_paimon_loadable
@@ -277,6 +275,7 @@ if(BUILD_UNITTESTS)
     target_compile_definitions(
       unittest_paimon_loadable
       PRIVATE
+        PAIMON_TEST_DUCKDB_SOURCE_ID="${GIT_COMMIT_HASH}"
         PAIMON_TEST_LOADABLE_PATH="$<TARGET_FILE:${LOADABLE_EXTENSION_NAME}>"
         PAIMON_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
     # The capability target is declared after DuckDB configures extension
@@ -304,9 +303,12 @@ if(BUILD_UNITTESTS)
         "-DTEST_BINARY=$<TARGET_FILE:unittest_paimon_loadable>"
         "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/loadable-test-work" -P
         "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/run_snapshot_binding.cmake"
-      DEPENDS unittest_paimon_loadable)
+      DEPENDS unittest_paimon_loadable
+      USES_TERMINAL)
     add_dependencies(paimon_check_snapshot_binding
                      paimon_check_scan_definitions)
+  else()
+    message(STATUS "Skipping Paimon scan-definition test: requires Linux extension loading")
   endif()
 endif()
 if(APPLE)
