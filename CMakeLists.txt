@@ -308,7 +308,10 @@ if(BUILD_UNITTESTS)
     add_dependencies(paimon_check_snapshot_binding
                      paimon_check_scan_definitions)
   else()
-    message(STATUS "Skipping Paimon scan-definition test: requires Linux extension loading")
+    message(
+      STATUS
+        "Skipping Paimon scan-definition test: requires Linux extension loading"
+    )
   endif()
 endif()
 if(APPLE)
