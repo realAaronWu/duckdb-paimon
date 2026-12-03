@@ -56,10 +56,11 @@ using PaimonScanDefinitionVisitorV1 = bool (*)(void *context, const TableFunctio
 // v1 yields exactly the path (VARCHAR) and warehouse/database/table (three VARCHARs) definitions,
 // without catalog qualification. Order is unspecified. An incompatible change to this inventory,
 // calling convention or result statuses requires a new symbol version. Accept only OK with both
-// expected definitions once, including their complete signatures. An unknown status or missing,
-// duplicate or unrecognized definition is failure. For each candidate, compare the full signature,
-// semantic flags, all relevant callback slots (including nulls), and function_info against one
-// trusted definition. Neither a matching name nor callback membership in one module suffices.
+// expected definitions once, including their complete signatures (v1 has no parameter defaults). An unknown status or
+// missing, duplicate or unrecognized definition is failure. For each candidate, compare the full signature, semantic
+// flags, all relevant callback slots (including nulls), and function_info against one trusted definition. For a bound
+// scan check its effective callbacks and flags as well as its declared definition. Neither a matching name nor callback
+// membership in one module suffices.
 //
 // The borrowed definition is valid during the callback only. Keep the module loaded while using
 // or destroying copies. A false visitor result stops traversal immediately. Discard all staged
@@ -68,7 +69,8 @@ using PaimonScanDefinitionVisitorV1 = bool (*)(void *context, const TableFunctio
 // rejects the attempt. No callback binds a query or opens a scan on behalf of the producer.
 //
 // Successful references may be cached per database instance and verified loaded image, with the
-// image retained until their final use and destruction. Check the manager on initial discovery
-// (including Paimon-first LOAD) or after OnExtensionLoaded publishes the path (consumer-first).
+// image retained until their final use and destruction. Discover already loaded Paimon through
+// the manager with the host's load synchronization. For a later LOAD use OnExtensionLoaded,
+// after the manager records the path. Do not reacquire the load lock inside that callback.
 extern "C" duckdb::PaimonScanDefinitionStatusV1
 paimon_visit_scan_definitions_v1(void *context, duckdb::PaimonScanDefinitionVisitorV1 visitor) noexcept;

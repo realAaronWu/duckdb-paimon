@@ -143,7 +143,7 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 	REQUIRE(bind_data);
 	connection.Rollback();
 
-	auto properties = [](const TableFunction &f) {
+	auto properties = [](const BaseTableFunction &f) {
 		return std::tie(f.function, f.bind, f.bind_replace, f.bind_operator, f.init_global, f.init_local,
 		                f.in_out_function, f.in_out_function_final, f.statistics, f.statistics_extended, f.dependency,
 		                f.cardinality, f.get_metrics, f.pushdown_complex_filter, f.pushdown_expression, f.to_string,
@@ -156,7 +156,20 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 		                f.function_info, f.order_preservation_type, f.global_initialization, f.parallelism);
 	};
 	auto identical = [&](const TableFunction &a, const TableFunction &b) {
-		return a.GetSignature() == b.GetSignature() && properties(a) == properties(b);
+		const auto &signature = a.GetSignature();
+		const auto &other = b.GetSignature();
+		if (signature != other || properties(a) != properties(b)) {
+			return false;
+		}
+		// DuckDB's signature equality omits explicit namedness and parameter defaults.
+		for (idx_t i = 0; i < signature.GetParameterCount(); ++i) {
+			const auto &param = signature.GetParameter(i);
+			const auto &peer = other.GetParameter(i);
+			if (param.IsNamed() != peer.IsNamed() || param.HasDefaultValue() || peer.HasDefaultValue()) {
+				return false;
+			}
+		}
+		return true;
 	};
 	REQUIRE(identical(attached, *three));
 
@@ -227,15 +240,21 @@ TEST_CASE("Paimon scan definitions match normal dynamic registration", "[paimon]
 	REQUIRE(published.empty());
 	REQUIRE(publish(status, state));
 	REQUIRE(published.size() == 2);
-	auto replaced = *path;
+	BoundTableFunction replaced(*path);
+	REQUIRE(properties(replaced) == properties(*path));
+	REQUIRE(identical(*replaced.GetDefinition(), *path));
 	replaced.function = UnexpectedScan;
 	REQUIRE(replaced.get_bind_info == path->get_bind_info);
+	auto changed_default = *path;
+	changed_default.GetSignature().GetParameter(0).SetDefaultValue(Value("unused-test-default"));
+	REQUIRE(changed_default.GetSignature() == path->GetSignature());
 	auto changed_call = *path;
 	changed_call.call_return_type = StatementReturnType::NOTHING;
 	REQUIRE(changed_call.call_return_type != path->call_return_type);
 	for (const auto &definition : published) {
 		CHECK_FALSE(identical(definition, *foreign));
-		CHECK_FALSE(identical(definition, replaced));
+		CHECK_FALSE(properties(definition) == properties(replaced));
+		CHECK_FALSE(identical(definition, changed_default));
 		CHECK_FALSE(identical(definition, changed_call));
 	}
 	auto result = connection.Query("SELECT count(*) FROM paimon_scan(" +
